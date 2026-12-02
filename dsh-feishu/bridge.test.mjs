@@ -193,9 +193,10 @@ async function startBridge(t, options = {}) {
   const projects = Object.fromEntries(['a', 'b'].map((alias) => [alias, { cwd: directory, feishu: { appId: alias, appSecretPath: secret } }]));
   const config = writeFile('config.json', JSON.stringify({
     dshBin: binary, projects, defaultCwd: directory, statePath: path.join(directory, 'state.json'),
-    steerSocket: path.join(directory, 'steer.sock'), webPatch: writeFile('web.yml', ''),
+    steerSocket: path.join(directory, 'steer.sock'), webPatch: writeFile('web.yml', options.webPatch || ''),
     ...options.config,
   }));
+  if (options.homePatch) writeFile('cordis.patch.yml', options.homePatch);
   if (options.state) writeFile('state.json', JSON.stringify(options.state));
   if (options.groupMessages) writeFile('group-messages.json', JSON.stringify(options.groupMessages));
   const traceFile = writeFile('trace.jsonl', '');
@@ -203,7 +204,8 @@ async function startBridge(t, options = {}) {
   const child = spawn(process.execPath, [path.join(directory, 'feishu-dsh-bridge.mjs')], {
     cwd: directory, stdio: ['pipe', 'pipe', 'pipe'], env: {
       ...process.env, FEISHU_DSH_CONFIG: config, FEISHU_DSH_LOG_DIR: path.join(directory, 'logs'),
-      DSH_INSTALL_DIR: path.dirname(path.dirname(binary)), TEST_OPTIONS: JSON.stringify(options),
+      DSH_HOME: directory,
+      DSH_INSTALL_DIR: path.dirname(path.dirname(options.config?.dshBin || binary)), TEST_OPTIONS: JSON.stringify(options),
       TEST_TRACE: traceFile, TEST_CONTROL: controlFile, TEST_FAIL_PROGRESS: options.failProgress ? '1' : '0',
     },
   });
@@ -248,6 +250,43 @@ async function startBridge(t, options = {}) {
   return { directory, child, events, traces, wait, message, control, prompts, finalCards };
 }
 const cardText = (event) => event.card?.body.elements[0].content || event.input?.card?.body.elements[0].content || event.input?.text || '';
+
+// Optional integration uses the installed DSH CLI without a model prompt or a
+// real Feishu connection. The public model catalog is read from local config.
+test('real DSH inherits bundle, Web and home model defaults', { skip: !process.env.TEST_DSH_BIN }, async (t) => {
+  const providers = `- id: llm-pi-ai
+  config:
+    providers:
+      local-gateway:
+        api: openai-completions
+        baseURL: http://127.0.0.1:9/v1
+        models:
+          - id: fixture-first
+          - id: fixture-second
+`;
+  for (const scenario of [
+    { name: 'UI-only Web patch inherits the DSH bundle',
+      webPatch: '- id: ui-settings-general\n  config:\n    welcomeNoticeVersion: 2026-09-28.1\n',
+      expected: ['deepseek-official', 'deepseek-flash'] },
+    { name: 'Web flow-style YAML selects a custom provider',
+      webPatch: providers + '- id: agent-default-model\n  config: {provider: local-gateway, model: fixture-first}\n',
+      expected: ['local-gateway', 'fixture-first'] },
+    { name: 'UI-only Web patch preserves home defaults and inserted plugins',
+      webPatch: '- id: ui-settings-general\n  config: {welcomeNoticeVersion: 2026-09-28.1}\n',
+      homePatch: providers + '- id: agent-default-model\n  config: {provider: local-gateway, model: fixture-second}\n' +
+        '- insert:\n    - id: home-extra\n      name: "@deepseek-ai/dsh-session-title"\n      disabled: true\n',
+      expected: ['local-gateway', 'fixture-second'] },
+  ]) await t.test(scenario.name, async (t) => {
+    const h = await startBridge(t, { ...scenario, config: { dshBin: process.env.TEST_DSH_BIN,
+      patch: path.join(HERE, 'acp.patch.yml'), steerPatch: path.join(HERE, 'steer.patch.yml') } });
+    h.message('/model');
+    const response = await h.wait(() => h.events.find((event) => cardText(event).includes('**模型**')));
+    assert.ok(cardText(response).includes(JSON.stringify(scenario.expected)), cardText(response));
+    h.message('/status');
+    await h.wait(() => h.events.find((event) => cardText(event).includes('**状态**')));
+    assert.ok(h.events.some((event) => cardText(event).includes(JSON.stringify(scenario.expected))));
+  });
+});
 
 test('running messages append in order to one owned reply and commands stay responsive', async (t) => {
   const h = await startBridge(t);

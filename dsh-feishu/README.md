@@ -16,7 +16,7 @@ DSH 运行中的追加消息通过随包侧车调用 `agent.steer()`，由当前
 ## 前置
 
 - 支持 ACP profile 的 DSH（导入版本为 `0.2.2-rc.5`）；`dshBin` 支持 PATH 中的 `dsh`、绝对可执行路径或 `lib/bin.js`
-- `~/.dsh/profiles/web/cordis.patch.yml` 已配好 provider 与默认模型（桥接会跟随它）
+- 已通过 DSH Web 设置模型凭据和默认模型；桥接继承 DSH 的默认值，Web patch 可以只有界面设置
 - 飞书自建应用，开启"长连接接收事件"，bot 能力已发布
 - Ubuntu x86_64，使用目标运行用户的登录会话执行 `systemctl --user`
 - Node ≥ 24.9，安装脚本会在需要时下载官方 Node.js 24 Linux x64 版本并校验 SHA-256；DSH 运行时要求见[官方升级说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/upgrade-guide/v0.2.1-rc.2/node-24/guide.md)
@@ -162,9 +162,12 @@ systemctl --user status dsh-web.service dsh-feishu.service --no-pager
 - **权限**：`acp.patch.yml` 固定为 `danger-full-access` + `approval: never`。
   飞书发来的任务无人值守，不能等审批；因此 **bot 的私聊/群成员就是权限边界**，慎加人。
   审批卡片代码仍在（`onPermission`），若改回 `ask` 策略可直接用。
-- **模型**：启动时读取 `~/.dsh/profiles/web/cordis.patch.yml` 的 `agent-default-model`，
-  注入 `DSH_ACP_PROVIDER/MODEL`。GUI 改默认模型后 **重启服务** 生效。
-  `/model` 切换只影响当前会话。
+- **模型**：由 DSH 原生 `agentDefaultModel` 服务决定，基础 bundle 与 ACP profile
+  按 DSH 规则加载本机通用配置 `$DSH_HOME/cordis.patch.yml`，再叠加 Web 配置
+  `$DSH_HOME/profiles/web/cordis.patch.yml`（默认 `DSH_HOME=~/.dsh`）。若两者都设置默认模型，Web overlay 优先。
+  Web patch 只有界面设置时仍继承 DSH 内置默认模型，不指定其他 provider 或模型作为兜底。
+  GUI 改默认模型后 **重启飞书服务**，发送 `/new` 后的新会话生效；已有会话保留原选择，
+  `/model` 切换只影响当前会话。启动日志只说明继承关系，`/model` 显示 DSH 返回的实际模型。
 
 ## 运维
 
@@ -183,6 +186,7 @@ tail -f ~/.dsh-feishu/logs/bridge.log            # 主日志（含 [dsh] 子进�
 
 ```sh
 npm test                       # 离线进程级冒烟，无需 DSH 安装、模型凭据或飞书连接
+TEST_DSH_BIN=/absolute/path/to/dsh/lib/bin.js npm test  # 额外验证真实 DSH 默认模型继承，无模型请求
 npm run test:steer             # 假飞书 + 真实 DSH / 模型的追加消息冒烟
 npm run test:perm              # 假飞书 + 真实 DSH / 模型的审批冒烟，使用临时 ask overlay
 ```

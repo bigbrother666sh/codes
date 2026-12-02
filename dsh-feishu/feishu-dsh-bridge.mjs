@@ -47,7 +47,7 @@ const DEFAULTS = {
   dshArgs: ['--profile', 'acp'],
   // The Web GUI's own patch supplies LLM providers + default model, so the
   // bridge follows whatever model the GUI is configured with.
-  webPatch: path.join(os.homedir(), '.dsh', 'profiles', 'web', 'cordis.patch.yml'),
+  webPatch: path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles', 'web', 'cordis.patch.yml'),
   patch: path.join(HERE, 'acp.patch.yml'),
   // Sidecar plugin (mounted via this overlay) that lets the bridge steer a
   // running agent: see steer-plugin/index.js.
@@ -87,28 +87,9 @@ function loadConfig() {
 }
 const cfg = loadConfig();
 
-// Follow the Web GUI's default model: parse its patch for agent-default-model.
-// Exported to the dsh child as DSH_ACP_PROVIDER/MODEL (read by acp.patch.yml).
-function readGuiDefaultModel() {
-  const fallback = { provider: 'volc', model: 'glm-5.4' };
-  try {
-    // Minimal YAML scan: find the agent-default-model row, then its provider/model.
-    const lines = fs.readFileSync(cfg.webPatch, 'utf8').split('\n');
-    const start = lines.findIndex((l) => /^-\s*id:\s*agent-default-model\b/.test(l));
-    if (start < 0) return fallback;
-    const out = {};
-    for (let i = start + 1; i < Math.min(lines.length, start + 12); i++) {
-      const l = lines[i];
-      if (/^-\s*id:/.test(l)) break;
-      const m = l.match(/^\s+(provider|model):\s*["']?([^"'\s#]+)["']?\s*(#.*)?$/);
-      if (m) out[m[1]] = m[2];
-    }
-    return out.provider && out.model ? out : fallback;
-  } catch (e) { log('[model] cannot read GUI default, using fallback', e.message); return fallback; }
-}
-const GUI_MODEL = readGuiDefaultModel();
-process.env.DSH_ACP_PROVIDER = GUI_MODEL.provider;
-process.env.DSH_ACP_MODEL = GUI_MODEL.model;
+// Let DSH resolve its bundle, profile and home defaults when creating an agent.
+// A user patch can contain only UI settings and still inherit a valid model.
+const DEFAULT_MODEL_LABEL = 'DSH 默认模型（创建会话时确定）';
 
 // ─── persistent chat → session map ───────────────────────────────
 const STATE = { data: {}, load() { try { this.data = JSON.parse(fs.readFileSync(cfg.statePath, 'utf8')); } catch { this.data = {}; } },
@@ -148,7 +129,7 @@ class Acp {
     this.ready = (async () => {
       const args = [...cfg.dshArgs, '--patch', cfg.webPatch, '--patch', cfg.patch, '--patch', cfg.steerPatch];
       const nodeScript = /\.[cm]?js$/.test(cfg.dshBin);
-      log('[acp] spawn', cfg.dshBin, args.join(' '), `· model ${GUI_MODEL.provider}/${GUI_MODEL.model}`);
+      log('[acp] spawn', cfg.dshBin, args.join(' '), '· model resolved by DSH');
       const child = spawn(nodeScript ? process.execPath : cfg.dshBin, nodeScript ? [cfg.dshBin, ...args] : args, {
         cwd: cfg.defaultCwd, stdio: ['pipe', 'pipe', 'pipe'],
         env: {
@@ -508,7 +489,7 @@ async function handleCommand(entry) {
       const runtime = runtimeFor(key);
       const st = runtime.current;
       const model = sess.get(key)?.configOptions?.find((option) => option.id === 'model')?.currentValue;
-      return reply(`**状态**\n项目: \`${STATE.data[key].project}\`\n会话: \`${sessionOf(key) || '(未创建)'}\`\n工作目录: \`${projectCwd(key)}\`\n模型: \`${model || `${GUI_MODEL.provider}/${GUI_MODEL.model}`}\`\n${st ? `▶ 运行中 · 工具调用 ${st.toolCount} 次 · 已并入 ${st.steered} 条消息` : '⏸ 空闲'}\n排队请求: ${queue.get(key)?.length || 0} · 群背景: ${groupMessages.count(key)}`);
+      return reply(`**状态**\n项目: \`${STATE.data[key].project}\`\n会话: \`${sessionOf(key) || '(未创建)'}\`\n工作目录: \`${projectCwd(key)}\`\n模型: \`${model || DEFAULT_MODEL_LABEL}\`\n${st ? `▶ 运行中 · 工具调用 ${st.toolCount} 次 · 已并入 ${st.steered} 条消息` : '⏸ 空闲'}\n排队请求: ${queue.get(key)?.length || 0} · 群背景: ${groupMessages.count(key)}`);
     }
     case '/new': case '/reset': case '/clear':
       await resetConversation(key, projectCwd(key), entry.resetPrepared);
@@ -522,7 +503,7 @@ async function handleCommand(entry) {
       const s = await sess.open(key, projectCwd(key));
       const opt = s.configOptions?.find((option) => option.id === 'model');
       const options = (opt?.options || []).flatMap((option) => option.options || [option]);
-      if (!arg) return reply(`**模型**（当前: \`${opt?.currentValue || `${GUI_MODEL.provider}/${GUI_MODEL.model}`}\`）\n${options.map((option) => `- \`${option.name}\``).join('\n')}`);
+      if (!arg) return reply(`**模型**（当前: \`${opt?.currentValue || DEFAULT_MODEL_LABEL}\`）\n${options.map((option) => `- \`${option.name}\``).join('\n')}`);
       const choice = options.find((option) => option.name === arg || option.value === arg);
       if (!choice) return reply(`未找到模型 \`${arg}\``);
       await sess.setModel(key, choice.value);
@@ -797,7 +778,7 @@ for (const [alias, project] of Object.entries(cfg.projects)) {
 if (!channels.size) die('no bot connected');
 // ACP session updates need the channel for the chat; resolve via the bound project.
 // Patch the two send sites that run outside onMessage (permission + progress).
-log('[ok] bridge up · model', `${GUI_MODEL.provider}/${GUI_MODEL.model}`, '· projects', [...channels.keys()].join(','));
+log('[ok] bridge up · model follows DSH defaults · projects', [...channels.keys()].join(','));
 process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
 async function shutdown() {
   if (shuttingDown) return;

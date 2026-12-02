@@ -1,16 +1,16 @@
 # Overlay for the dsh `acp` profile, applied by the Feishu bridge as:
 #   dsh --profile acp --patch ~/.dsh/profiles/web/cordis.patch.yml --patch <this file>
 #
-# Layer 1 (web's own patch) supplies the LLM providers and the default model,
-# so the bridge tracks whatever the Web GUI is configured with.
-# Layer 2 (this file) only sets the unattended-session policy and the route.
+# DSH composes its base bundle, Web user patch and home preferences. Agents
+# resolve their default model through DSH's agentDefaultModel service.
+# This overlay routes ACP through that service and sets unattended policy.
 
 - id: acp
+  inject: [acpAppStartup, agentDefaultModel]
   config:
-    # Filled by the bridge from the Web GUI's agent-default-model
-    # (DSH_ACP_PROVIDER / DSH_ACP_MODEL); falls back to volc/glm-5.4.
-    provider: !!js "process.env.DSH_ACP_PROVIDER || 'volc'"
-    model: !!js "process.env.DSH_ACP_MODEL || 'glm-5.4'"
+    # Read the resolved DSH selection after its service becomes available.
+    provider: !!js "ctx.agentDefaultModel.currentSelection().provider"
+    model: !!js "ctx.agentDefaultModel.currentSelection().model"
 
 # Unattended Feishu sessions run with full access and no approval prompts:
 # nobody may be watching the chat to click "allow".
