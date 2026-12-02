@@ -7,16 +7,20 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DSH_BIN = '/home/dsw/.npm/_npx/63d4cff42d507497/node_modules/@deepseek-ai/dsh/lib/bin.js';
+const DSH_BIN = process.env.DSH_BIN || 'dsh';
 const TARGET = path.join(HERE, '.smoke-perm-target', 'approved.txt'); // outside the smoke cwd → needs approval
 fs.rmSync(path.dirname(TARGET), { recursive: true, force: true });
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-feishu-smoke3-'));
 const cardsFile = path.join(tmp, 'cards.jsonl');
+const patch = path.join(tmp, 'ask.patch.yml');
+fs.writeFileSync(patch, fs.readFileSync(path.join(HERE, 'acp.patch.yml'), 'utf8').replaceAll('approval: never', 'approval: ask').replaceAll('policy: never', 'policy: ask'));
 fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({
-  feishu: { appId: 'cli_test', appSecretPath: path.join(tmp, 'secret') },
-  cwd: tmp, dshBin: DSH_BIN, dshArgs: ['--profile', 'acp'], patch: path.join(HERE, 'acp.patch.yml'),
-  statePath: path.join(tmp, 'state.json'), provider: 'volc', model: 'glm-5.4',
+  projects: { t: { cwd: tmp, feishu: { appId: 'cli_test', appSecretPath: path.join(tmp, 'secret') } } },
+  defaultCwd: tmp, dshBin: DSH_BIN, dshArgs: ['--profile', 'acp'], patch,
+  steerPatch: path.join(HERE, 'steer.patch.yml'), steerSocket: path.join(tmp, 'steer.sock'),
+  webPatch: process.env.WEB_PATCH || path.join(os.homedir(), '.dsh/profiles/web/cordis.patch.yml'),
+  statePath: path.join(tmp, 'state.json'),
 }));
 fs.writeFileSync(path.join(tmp, 'secret'), 'x');
 
@@ -41,6 +45,7 @@ const channel = {
   async updateCard(id, card) { write({ t: 'updateCard', id, card }); },
 };
 export const createLarkChannel = () => channel;
+export class DefaultCache {}
 export const Domain = { Feishu: 'feishu' };
 export const AppType = { SelfBuild: 0 };
 export const LoggerLevel = { warn: 2 };
@@ -50,9 +55,16 @@ fs.mkdirSync(modDir, { recursive: true });
 fs.writeFileSync(path.join(modDir, 'package.json'), JSON.stringify({ name: '@larksuiteoapi/node-sdk', type: 'module', exports: './index.js' }));
 fs.writeFileSync(path.join(modDir, 'index.js'), fakeSdk);
 fs.copyFileSync(path.join(HERE, 'feishu-dsh-bridge.mjs'), path.join(tmp, 'bridge.mjs'));
+for (const file of ['conversations.mjs', 'notices.mjs', 'steer-plugin/index.js', 'steer-plugin/package.json']) {
+  fs.mkdirSync(path.dirname(path.join(tmp, file)), { recursive: true });
+  fs.copyFileSync(path.join(HERE, file), path.join(tmp, file));
+}
 fs.writeFileSync(path.join(tmp, 'ctl.jsonl'), '');
+const credentials = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), '.credentials.yaml');
+fs.mkdirSync(path.join(tmp, 'dsh-home'), { recursive: true });
+if (fs.existsSync(credentials)) fs.copyFileSync(credentials, path.join(tmp, 'dsh-home/.credentials.yaml'));
 
-const env = { ...process.env, FEISHU_DSH_CONFIG: path.join(tmp, 'config.json'), FEISHU_DSH_LOG_DIR: path.join(tmp, 'logs'), DSH_HOME: path.join(os.tmpdir(), 'dsh-feishu-smoke-home') };
+const env = { ...process.env, FEISHU_DSH_CONFIG: path.join(tmp, 'config.json'), FEISHU_DSH_LOG_DIR: path.join(tmp, 'logs'), DSH_HOME: path.join(tmp, 'dsh-home') };
 const bridge = spawn(process.execPath, [path.join(tmp, 'bridge.mjs')], { cwd: tmp, env, stdio: ['ignore', 'pipe', 'pipe'] });
 bridge.stderr.on('data', (d) => { for (const l of String(d).trim().split('\n')) if (l && !/\[dsh\]|\[acp\] (spawn|initialized)/.test(l)) console.log('   [bridge]', l.replace(/^\[[^\]]+\] /, '').slice(0, 220)); });
 
@@ -88,7 +100,6 @@ console.log('   ack:', md(ack));
 // final = any button-less updateCard after the ack, on a different message
 const ackIdx = cards().findIndex((o) => o.id === perm.id && o.t === 'updateCard');
 const final = await waitFor((o) => o.t === 'updateCard' && o.id !== perm.id && buttons(o).length === 0, 90000, 'final card', ackIdx + 1);
-console.log('   final:', JSON.stringify(md(final).slice(0, 200)));
 console.log('   final:', JSON.stringify(md(final).slice(0, 200)));
 
 // side effect is the real assertion; the final card just has to arrive

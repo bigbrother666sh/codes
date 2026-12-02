@@ -4,7 +4,12 @@
   "description": "Feishu bots ⇄ DeepSeek Harness over the ACP stdio profile",
   "type": "module",
   "private": true,
-  "scripts": { "start": "node feishu-dsh-bridge.mjs", "test:perm": "node smoke3-perm.mjs" },
+  "scripts": {
+    "start": "node feishu-dsh-bridge.mjs",
+    "test": "node --check feishu-dsh-bridge.mjs && node --check steer-plugin/index.js && bash -n deploy.sh && node --test bridge.test.mjs deploy.test.mjs",
+    "test:steer": "node smoke-steer.mjs",
+    "test:perm": "node smoke3-perm.mjs"
+  },
   "dependencies": { "@larksuiteoapi/node-sdk": "1.72.0" },
   "engines": { "node": ">=20" }
 }

@@ -8,8 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DSH_BIN = process.env.DSH_BIN || '/home/dsw/.npm/_npx/63d4cff42d507497/node_modules/@deepseek-ai/dsh/lib/bin.js';
-if (!process.env.VOLC_API_KEY) { console.error('VOLC_API_KEY required'); process.exit(2); }
+const DSH_BIN = process.env.DSH_BIN || 'dsh';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-feishu-steer-'));
 const cardsFile = path.join(tmp, 'cards.jsonl');
@@ -19,7 +18,8 @@ fs.writeFileSync(path.join(tmp, 'steer.patch.yml'), fs.readFileSync(path.join(HE
 fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({
   projects: { t: { cwd: tmp, feishu: { appId: 'cli_test', appSecretPath: path.join(tmp, 'secret') } } },
   dshBin: DSH_BIN, dshArgs: ['--profile', 'acp'], patch: path.join(HERE, 'acp.patch.yml'), steerPatch: path.join(tmp, 'steer.patch.yml'), steerSocket: sock,
-  statePath: path.join(tmp, 'state.json'), webPatch: process.env.HOME + '/.dsh/profiles/web/cordis.patch.yml',
+  defaultCwd: tmp, statePath: path.join(tmp, 'state.json'),
+  webPatch: process.env.WEB_PATCH || path.join(os.homedir(), '.dsh/profiles/web/cordis.patch.yml'),
 }));
 fs.writeFileSync(path.join(tmp, 'secret'), 'x');
 
@@ -42,6 +42,7 @@ const channel = {
   async updateCard(id, card) { write({ t: 'updateCard', id, card }); },
 };
 export const createLarkChannel = () => channel;
+export class DefaultCache {}
 export const Domain = { Feishu: 'feishu' };
 export const AppType = { SelfBuild: 0 };
 export const LoggerLevel = { warn: 2 };
@@ -51,7 +52,14 @@ fs.mkdirSync(modDir, { recursive: true });
 fs.writeFileSync(path.join(modDir, 'package.json'), JSON.stringify({ name: '@larksuiteoapi/node-sdk', type: 'module', exports: './index.js' }));
 fs.writeFileSync(path.join(modDir, 'index.js'), fakeSdk);
 fs.copyFileSync(path.join(HERE, 'feishu-dsh-bridge.mjs'), path.join(tmp, 'bridge.mjs'));
+for (const file of ['conversations.mjs', 'notices.mjs', 'steer-plugin/index.js', 'steer-plugin/package.json']) {
+  fs.mkdirSync(path.dirname(path.join(tmp, file)), { recursive: true });
+  fs.copyFileSync(path.join(HERE, file), path.join(tmp, file));
+}
 fs.writeFileSync(path.join(tmp, 'ctl.jsonl'), '');
+const credentials = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), '.credentials.yaml');
+fs.mkdirSync(path.join(tmp, 'dsh-home'), { recursive: true });
+if (fs.existsSync(credentials)) fs.copyFileSync(credentials, path.join(tmp, 'dsh-home/.credentials.yaml'));
 
 const env = { ...process.env, FEISHU_DSH_CONFIG: path.join(tmp, 'config.json'), FEISHU_DSH_LOG_DIR: path.join(tmp, 'logs'), DSH_HOME: path.join(tmp, 'dsh-home') };
 const bridge = spawn(process.execPath, [path.join(tmp, 'bridge.mjs')], { cwd: tmp, env, stdio: ['ignore', 'pipe', 'pipe'] });

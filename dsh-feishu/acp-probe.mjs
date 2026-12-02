@@ -4,7 +4,9 @@
 import { spawn } from 'node:child_process';
 
 const [bin, patch, cwd, ...prompt] = process.argv.slice(2);
-const p = spawn(process.execPath, [bin, '--profile', 'acp', '--patch', process.env.WEB_PATCH, '--patch', patch, ...(process.env.EXTRA_PATCH ? ['--patch', process.env.EXTRA_PATCH] : [])], {
+const args = ['--profile', 'acp', ...(process.env.WEB_PATCH ? ['--patch', process.env.WEB_PATCH] : []), '--patch', patch, ...(process.env.EXTRA_PATCH ? ['--patch', process.env.EXTRA_PATCH] : [])];
+const nodeScript = /\.[cm]?js$/.test(bin);
+const p = spawn(nodeScript ? process.execPath : bin, nodeScript ? [bin, ...args] : args, {
   cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env,
 });
 let buf = '';

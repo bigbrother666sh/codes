@@ -4,6 +4,6 @@
 
 - insert:
     - id: feishu-steer
-      name: /home/dsw/codes/dsh-feishu/steer-plugin/index.js
+      name: !!js process.env.DSH_FEISHU_STEER_PLUGIN
       config:
-        socketPath: /home/dsw/.dsh-feishu/steer.sock
+        socketPath: !!js process.env.DSH_FEISHU_STEER_SOCKET

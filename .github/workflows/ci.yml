@@ -35,3 +35,7 @@ jobs:
     - name: Tests and self-test
       working-directory: bridge
       run: npm test
+
+    - name: DSH bridge offline smoke tests
+      working-directory: dsh-feishu
+      run: npm test
