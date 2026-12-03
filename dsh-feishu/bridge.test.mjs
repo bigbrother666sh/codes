@@ -519,6 +519,21 @@ test('card send failure falls back to text and never updates the text message', 
   assert.equal(cardText(sends.at(-1)), 'CARD_FALLBACK');
 });
 
+test('Feishu 230001 on the final update sends the answer as text', async (t) => {
+  const h = await startBridge(t, { notCard: true });
+  h.message('FINAL_NOT_CARD');
+  const prompt = await h.wait(() => h.prompts()[0]);
+  // Finish before the 1.5s progress tick so the failing update is the final one.
+  h.control('finish', prompt.params.sessionId);
+  await h.wait(() => h.events.some((event) => event.type === 'send' && cardText(event) === 'FINAL_NOT_CARD'));
+  const errors = h.events.filter((event) => event.type === 'update-error');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, 230001);
+  const final = h.events.find((event) => event.type === 'send' && cardText(event) === 'FINAL_NOT_CARD');
+  assert.ok(final.input.text);
+  assert.equal(final.input.card, undefined);
+});
+
 test('Feishu 230001 downgrades progress and final delivery to text', async (t) => {
   const h = await startBridge(t, { notCard: true });
   h.message('NOT_A_CARD');
