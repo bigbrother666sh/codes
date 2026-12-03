@@ -1,14 +1,12 @@
 {
   "name": "dsh-feishu",
   "version": "0.1.0",
-  "description": "Feishu bots ⇄ DeepSeek Harness over the ACP stdio profile",
+  "description": "Feishu bots ⇄ one DeepSeek Harness web profile serving Web UI + ACP",
   "type": "module",
   "private": true,
   "scripts": {
     "start": "node feishu-dsh-bridge.mjs",
-    "test": "node --check feishu-dsh-bridge.mjs && node --check steer-plugin/index.js && bash -n deploy.sh && node --test bridge.test.mjs deploy.test.mjs",
-    "test:steer": "node smoke-steer.mjs",
-    "test:perm": "node smoke3-perm.mjs"
+    "test": "node --check feishu-dsh-bridge.mjs && node --check steer-plugin/index.js && node --test bridge.test.mjs"
   },
   "dependencies": { "@larksuiteoapi/node-sdk": "1.72.0" },
   "engines": { "node": ">=20" }

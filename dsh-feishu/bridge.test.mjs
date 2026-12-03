@@ -59,6 +59,7 @@ async function fakeDsh() {
   const options = JSON.parse(process.env.TEST_OPTIONS);
   const write = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
   const trace = (event) => fs.appendFileSync(process.env.TEST_TRACE, JSON.stringify(event) + '\n');
+  if (options.webUrl) process.stdout.write(`dsh web: ${options.webUrl}\n`);
   const registryPath = path.join(process.env.DSH_INSTALL_DIR, 'sessions.json');
   const registry = fs.existsSync(registryPath) ? JSON.parse(fs.readFileSync(registryPath)) : {};
   const agents = new Map();
@@ -189,11 +190,52 @@ async function startBridge(t, options = {}) {
   writeFile(`${scope}schemastery/package.json`, '{"type":"module","exports":{".":"./lib/index.mjs","./package.json":"./package.json"}}');
   writeFile(`${scope}schemastery/lib/index.mjs`, 'export default { object: value => value, string: () => ({ required() { return this; } }) };');
   const binary = writeFile(`${scope}dsh/lib/bin.mjs`, `(${fakeDsh})();`);
+  // The bridge boots the official `web` profile. Tests carry the real bundle list
+  // and a managed overlay so the optional integration below can use installed
+  // DSH; the fake DSH ignores both.
+  writeFile('profiles/web/package.json', JSON.stringify({
+    name: 'dsh-profile-web', private: true, dependencies: {},
+    dsh: { profile: { bundles: [
+      '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-acp-app',
+    ] } },
+  }));
+  writeFile('profiles/web/cordis.yml', '[]\n');
+  writeFile('profiles/web/cordis.patch.yml', options.profilePatch || '[]\n');
+  writeFile('profiles/web/dsh-feishu.patch.yml', `# managed by tests
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: 0
+- id: web-runtime
+  config:
+    openBrowser: false
+    printUrl: false
+- id: permission
+  config:
+    presets:
+      read-only: {sandbox: read-only, approval: ask}
+      workspace-write: {sandbox: workspace-write, approval: ask}
+      danger-full-access: {sandbox: danger-full-access, approval: never}
+    defaultPreset: danger-full-access
+- id: approval
+  config:
+    policy: never
+- id: acp
+  inject: [acpAppStartup, agentDefaultModel]
+  config:
+    provider: !!js "ctx.agentDefaultModel.currentSelection().provider"
+    model: !!js "ctx.agentDefaultModel.currentSelection().model"
+- insert:
+    - id: feishu-steer
+      name: ${JSON.stringify(path.join(directory, 'steer-plugin/index.js'))}
+      config:
+        socketPath: ${JSON.stringify(path.join(directory, 'steer.sock'))}
+`);
   const secret = writeFile('secret', 'test');
   const projects = Object.fromEntries(['a', 'b'].map((alias) => [alias, { cwd: directory, feishu: { appId: alias, appSecretPath: secret } }]));
   const config = writeFile('config.json', JSON.stringify({
     dshBin: binary, projects, defaultCwd: directory, statePath: path.join(directory, 'state.json'),
-    steerSocket: path.join(directory, 'steer.sock'), webPatch: writeFile('web.yml', options.webPatch || ''),
+    steerSocket: path.join(directory, 'steer.sock'),
     ...options.config,
   }));
   if (options.homePatch) writeFile('cordis.patch.yml', options.homePatch);
@@ -251,6 +293,16 @@ async function startBridge(t, options = {}) {
 }
 const cardText = (event) => event.card?.body.elements[0].content || event.input?.card?.body.elements[0].content || event.input?.text || '';
 
+test('Web startup URL is kept in the bridge log', async (t) => {
+  const url = 'http://127.0.0.1:3080/?token=test-token';
+  const h = await startBridge(t, { webUrl: url });
+  h.message('/sessions');
+  await h.wait(() => {
+    try { return fs.readFileSync(path.join(h.directory, 'logs', 'bridge.log'), 'utf8').includes(url); }
+    catch { return false; }
+  });
+});
+
 // Optional integration uses the installed DSH CLI without a model prompt or a
 // real Feishu connection. The public model catalog is read from local config.
 test('real DSH inherits bundle, Web and home model defaults', { skip: !process.env.TEST_DSH_BIN }, async (t) => {
@@ -265,20 +317,19 @@ test('real DSH inherits bundle, Web and home model defaults', { skip: !process.e
           - id: fixture-second
 `;
   for (const scenario of [
-    { name: 'UI-only Web patch inherits the DSH bundle',
-      webPatch: '- id: ui-settings-general\n  config:\n    welcomeNoticeVersion: 2026-09-28.1\n',
+    { name: 'UI-only web profile patch inherits the DSH bundle',
+      profilePatch: '- id: ui-settings-general\n  config:\n    welcomeNoticeVersion: 2026-09-28.1\n',
       expected: ['deepseek-official', 'deepseek-flash'] },
-    { name: 'Web flow-style YAML selects a custom provider',
-      webPatch: providers + '- id: agent-default-model\n  config: {provider: local-gateway, model: fixture-first}\n',
+    { name: 'web profile selects a custom provider',
+      profilePatch: providers + '- id: agent-default-model\n  config: {provider: local-gateway, model: fixture-first}\n',
       expected: ['local-gateway', 'fixture-first'] },
-    { name: 'UI-only Web patch preserves home defaults and inserted plugins',
-      webPatch: '- id: ui-settings-general\n  config: {welcomeNoticeVersion: 2026-09-28.1}\n',
+    { name: 'UI-only web profile patch preserves home defaults and inserted plugins',
+      profilePatch: '- id: ui-settings-general\n  config: {welcomeNoticeVersion: 2026-09-28.1}\n',
       homePatch: providers + '- id: agent-default-model\n  config: {provider: local-gateway, model: fixture-second}\n' +
         '- insert:\n    - id: home-extra\n      name: "@deepseek-ai/dsh-session-title"\n      disabled: true\n',
       expected: ['local-gateway', 'fixture-second'] },
   ]) await t.test(scenario.name, async (t) => {
-    const h = await startBridge(t, { ...scenario, config: { dshBin: process.env.TEST_DSH_BIN,
-      patch: path.join(HERE, 'acp.patch.yml'), steerPatch: path.join(HERE, 'steer.patch.yml') } });
+    const h = await startBridge(t, { ...scenario, config: { dshBin: process.env.TEST_DSH_BIN } });
     h.message('/model');
     const response = await h.wait(() => h.events.find((event) => cardText(event).includes('**模型**')));
     assert.ok(cardText(response).includes(JSON.stringify(scenario.expected)), cardText(response));

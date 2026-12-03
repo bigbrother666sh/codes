@@ -1,12 +1,14 @@
 /**
  * Feishu ⇄ DeepSeek Harness bridge
  *
- * Drives `dsh --profile acp` over stdio JSON-RPC (ACP v1) and exposes it to a
- * Feishu bot via the Lark long-connection (no public endpoint needed).
+ * Drives one DSH process (`--profile web`) over stdio JSON-RPC (ACP v1)
+ * and exposes it to a Feishu bot via the Lark long-connection. The same dsh
+ * process also serves the Web UI, so the official `web` profile is the only
+ * DSH composition; the bridge is its only ACP client.
  *
  *   Feishu ──ws── LarkChannel ──┐
  *                               ├─ bridge (this file)
- *   dsh --profile acp ──stdio──┘   one ACP agent process, one session per chat
+ *   dsh --profile web ─────stdio┘   Web UI + every Feishu chat in one process
  *
  * Commands (in chat): /new /stop /status /model /cwd /help /sessions
  * Config: ~/.dsh-feishu/config.json  (see config.example.json)
@@ -44,14 +46,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.FEISHU_DSH_CONFIG || path.join(os.homedir(), '.dsh-feishu', 'config.json');
 const DEFAULTS = {
   dshBin: process.env.DSH_BIN || 'dsh',
-  dshArgs: ['--profile', 'acp'],
-  // The Web GUI's own patch supplies LLM providers + default model, so the
-  // bridge follows whatever model the GUI is configured with.
-  webPatch: path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles', 'web', 'cordis.patch.yml'),
-  patch: path.join(HERE, 'acp.patch.yml'),
-  // Sidecar plugin (mounted via this overlay) that lets the bridge steer a
-  // running agent: see steer-plugin/index.js.
-  steerPatch: path.join(HERE, 'steer.patch.yml'),
+  dshArgs: ['--profile', 'web'],
+  // Managed overlay under the single official `web` profile. It carries the
+  // Web host config, unattended permission policy, ACP default-model route,
+  // OSBI MCP client and the steer sidecar. The deploy script generates it.
+  patch: path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+    'profiles', 'web', 'dsh-feishu.patch.yml'),
   steerSocket: path.join(os.homedir(), '.dsh-feishu', 'steer.sock'),
   defaultCwd: os.homedir(),
   allowedChats: [],        // empty = accept all DMs + all group mentions
@@ -82,13 +82,13 @@ function loadConfig() {
   cfg.groupMessagesPath = untildify(cfg.groupMessagesPath || path.join(path.dirname(CONFIG_PATH), 'group-messages.json'));
   cfg.noticesPath = untildify(cfg.noticesPath || path.join(path.dirname(CONFIG_PATH), 'notices.json'));
   if (!Number.isFinite(cfg.requestTimeoutMs) || cfg.requestTimeoutMs <= 0) die('requestTimeoutMs must be positive');
-  for (const k of ['dshBin', 'webPatch', 'patch', 'steerPatch', 'steerSocket']) cfg[k] = untildify(cfg[k]);
+  for (const k of ['dshBin', 'patch', 'steerSocket']) cfg[k] = untildify(cfg[k]);
   return cfg;
 }
 const cfg = loadConfig();
 
-// Let DSH resolve its bundle, profile and home defaults when creating an agent.
-// A user patch can contain only UI settings and still inherit a valid model.
+// The ACP row resolves the same agent-default-model the Web UI edits, so a
+// freshly created Feishu session follows the profile's configured route.
 const DEFAULT_MODEL_LABEL = 'DSH 默认模型（创建会话时确定）';
 
 // ─── persistent chat → session map ───────────────────────────────
@@ -127,7 +127,7 @@ class Acp {
   async start() {
     if (this.ready) return this.ready;
     this.ready = (async () => {
-      const args = [...cfg.dshArgs, '--patch', cfg.webPatch, '--patch', cfg.patch, '--patch', cfg.steerPatch];
+      const args = [...cfg.dshArgs, '--patch', cfg.patch];
       const nodeScript = /\.[cm]?js$/.test(cfg.dshBin);
       log('[acp] spawn', cfg.dshBin, args.join(' '), '· model resolved by DSH');
       const child = spawn(nodeScript ? process.execPath : cfg.dshBin, nodeScript ? [cfg.dshBin, ...args] : args, {
@@ -177,7 +177,12 @@ class Acp {
     this.buf += d; let nl;
     while ((nl = this.buf.indexOf('\n')) >= 0) {
       const line = this.buf.slice(0, nl); this.buf = this.buf.slice(nl + 1);
-      if (!line.trim()) continue; let m; try { m = JSON.parse(line); } catch { continue; }
+      if (!line.trim()) continue;
+      // The Web app prints its authenticated URL once at startup. Keep it in
+      // the bridge log (journal) instead of dropping it with other non-JSON
+      // lines: it is the only way to reach the Web UI after a token rotation.
+      if (line.startsWith('dsh web: ')) { log('[web]', line.slice('dsh web: '.length).trim()); continue; }
+      let m; try { m = JSON.parse(line); } catch { continue; }
       // Handlers are isolated: a throwing handler must not kill the ACP reader.
       const safe = (fn) => { try { fn(); } catch (e) { log('[acp] handler error', e.stack || e.message); } };
       if (m.id !== undefined && this.pending.has(m.id)) { const h = this.pending.get(m.id); this.pending.delete(m.id); safe(() => m.error ? h.rej(new Error(`${m.error.message} ${JSON.stringify(m.error.data ?? '')}`)) : h.res(m.result)); continue; }

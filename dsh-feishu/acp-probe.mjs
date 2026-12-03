@@ -1,10 +1,11 @@
-// Minimal ACP probe: spawn `dsh --profile acp`, initialize, open a session,
-// send one prompt, print every update, close. Used to verify the overlay.
+// Minimal ACP probe: spawn the single `dsh --profile web`, initialize, open
+// a session, send one prompt, print every update, close. Used to verify the
+// managed dsh-feishu.patch.yml overlay.
 // usage: node acp-probe.mjs <dsh-bin> <patch.yml> <cwd> [prompt...]
 import { spawn } from 'node:child_process';
 
 const [bin, patch, cwd, ...prompt] = process.argv.slice(2);
-const args = ['--profile', 'acp', ...(process.env.WEB_PATCH ? ['--patch', process.env.WEB_PATCH] : []), '--patch', patch, ...(process.env.EXTRA_PATCH ? ['--patch', process.env.EXTRA_PATCH] : [])];
+const args = ['--profile', 'web', '--patch', patch, ...(process.env.EXTRA_PATCH ? ['--patch', process.env.EXTRA_PATCH] : [])];
 const nodeScript = /\.[cm]?js$/.test(bin);
 const p = spawn(nodeScript ? process.execPath : bin, nodeScript ? [bin, ...args] : args, {
   cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env,
