@@ -293,19 +293,45 @@ class Sessions {
 const mdCard = (content, extra = []) => ({ schema: '2.0', config: { wide_screen_mode: true }, body: { elements: [{ tag: 'markdown', content }, ...extra] } });
 const btn = (text, value, type = 'default') => ({ tag: 'button', text: { tag: 'plain_text', content: text }, type, value });
 // `content` is markdown text, or a ready card object (has `schema`) which is sent as-is.
-async function send(channel, chatId, content, replyTo, extra, notice = true) {
+// The result carries `cardSent`: false means the text fallback was used, so the
+// returned message id belongs to a text message and must never be card-updated
+// (Feishu answers 230001 "This message is NOT a card").
+async function send(channel, chatId, content, replyTo, extra, notice = true, forceText = false) {
   const card = typeof content === 'object' && content?.schema ? content : mdCard(content, extra);
   const text = String(card.body?.elements?.[0]?.content ?? '');
+  const plain = text.replace(/```[a-z]*\n?/g, '').replace(/[*#>|]/g, '');
+  const sendText = () => channel.send(chatId, { text: plain }, replyTo ? { replyTo } : undefined);
   const deliver = async () => {
-    try { return await channel.send(chatId, { card }, replyTo ? { replyTo } : undefined); }
-    catch (error) {
+    if (forceText) {
+      const result = await sendText();
+      return { ...result, cardSent: false };
+    }
+    try {
+      const result = await channel.send(chatId, { card }, replyTo ? { replyTo } : undefined);
+      return { ...result, cardSent: true };
+    } catch (error) {
       log('[feishu] card send failed, plain text fallback', error.message);
-      const plain = text.replace(/```[a-z]*\n?/g, '').replace(/[*#>|]/g, '');
-      const sendText = () => channel.send(chatId, { text: plain }, replyTo ? { replyTo } : undefined);
-      return notice ? notices.send(chatId, plain, sendText) : sendText();
+      const result = await sendText();
+      return { ...result, cardSent: false };
     }
   };
-  return notice ? notices.send(chatId, text, deliver) : deliver();
+  // Register both the card content and its plain fallback so another bot can
+  // recognise either delivery as a bridge notice. Returning cardSent lets the
+  // caller avoid card-updating a text-fallback message.
+  const result = await (notice ? notices.send(chatId, [text, plain], deliver) : deliver());
+  return result;
+}
+const isNotCardError = (error) => Number(error?.code ?? error?.response?.data?.code ?? error?.response?.code) === 230001
+  || /230001|NOT a card/i.test(String(error?.message ?? error));
+// Update only when the target is known to be a card. A 230001 means a prior
+// fallback made it text; callers downgrade to a fresh text delivery instead.
+async function updateCardSafely(channel, messageId, card, label) {
+  try { await channel.updateCard(messageId, card); return true; }
+  catch (error) {
+    if (isNotCardError(error)) log(`[${label}] target is not a card (230001), downgrade to text`, messageId);
+    else log(`[${label}] card update failed`, error.message);
+    return false;
+  }
 }
 const trunc = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
 function replyChunks(text) {
@@ -383,7 +409,7 @@ acp.on({
     st.pendingPerm = { reply, at: Date.now(), options: p.options || [] };
     const channel = channelFor(key);
     if (!channel) { st.pendingPerm = null; reply(CANCELLED); return; }
-    send(channel, chatId, permissionCard({ ...p, toolCall: info }), st.messageId).then((r) => { st.permMsgId = r?.messageId; }).catch((e) => {
+    send(channel, chatId, permissionCard({ ...p, toolCall: info }), st.messageId).then((r) => { if (r?.cardSent) st.permMsgId = r.messageId; }).catch((e) => {
       log('[perm] send failed', e.message);
       if (st.pendingPerm?.reply === reply) { st.pendingPerm = null; reply(CANCELLED); }
     });
@@ -409,7 +435,10 @@ async function runTurn(entry, st) {
   sessions.set(key, st);
   try {
     const first = await send(channel, chatId, progressCard(key, '💭 正在思考…'), messageId);
-    st.cardMsgId = first?.messageId;
+    // A text fallback has no card to update later; remember that and send the
+    // final answer as text too instead of provoking another 230001.
+    st.cardMsgId = first?.cardSent ? first.messageId : null;
+    if (!st.cardMsgId) st.cardBroken = true;
   } catch (error) {
     log('[progress] send failed', error.message);
   }
@@ -419,13 +448,15 @@ async function runTurn(entry, st) {
   let lastEdit = Date.now();
   const timer = setInterval(() => {
     const progress = `${st.toolCount}:${st.lastTool}:${st.steered}`;
-    if (!st.cardMsgId || edits >= 16 || (progress === lastKey && Date.now() - lastEdit < 120000)) return;
+    if (!st.cardMsgId || st.cardBroken || edits >= 16 || (progress === lastKey && Date.now() - lastEdit < 120000)) return;
     lastKey = progress;
     lastEdit = Date.now();
     edits++;
     const seconds = Math.round((Date.now() - st.startedAt) / 1000);
     const detail = `🔧 ${trunc(st.lastTool || '处理中', 40)} · ${seconds}s · 工具调用 ${st.toolCount} 次${st.steered ? ` · 已并入 ${st.steered} 条新消息` : ''}`;
-    channel.updateCard(st.cardMsgId, progressCard(key, detail)).catch(() => {});
+    void updateCardSafely(channel, st.cardMsgId, progressCard(key, detail), 'progress').then((ok) => {
+      if (!ok) { st.cardMsgId = null; st.cardBroken = true; }
+    });
   }, 1500);
   try {
     // The long-lived prompt owns the reply. The sidecar only appends while it runs.
@@ -442,23 +473,29 @@ async function runTurn(entry, st) {
     const chunks = replyChunks(final);
     const first = mdCard(chunks[0]);
     let updated = false;
-    if (st.cardMsgId) {
+    if (st.cardMsgId && !st.cardBroken) {
       // Once it contains an AI answer, other bots may retain it as background.
       notices.forget(st.cardMsgId);
-      try { await channel.updateCard(st.cardMsgId, first); updated = true; }
-      catch (error) { notices.remember(st.cardMsgId); log('[final] card update failed', error.message); }
+      updated = await updateCardSafely(channel, st.cardMsgId, first, 'final');
+      if (!updated) {
+        notices.remember(st.cardMsgId);
+        st.cardMsgId = null;
+        st.cardBroken = true;
+      }
     }
-    if (!updated) await send(channel, chatId, first, messageId, undefined, false);
+    if (!updated) await send(channel, chatId, first, messageId, undefined, false, st.cardBroken);
     for (const chunk of chunks.slice(1)) {
-      await send(channel, chatId, chunk, messageId, undefined, false);
+      await send(channel, chatId, chunk, messageId, undefined, false, st.cardBroken);
     }
     return result;
   } catch (error) {
-    if (st.cardMsgId && entry.generation === runtime.generation) {
-      try {
-        await channel.updateCard(st.cardMsgId, mdCard(`（系统出错）${trunc(error.message, 500)}`));
+    if (st.cardMsgId && !st.cardBroken && entry.generation === runtime.generation) {
+      if (await updateCardSafely(channel, st.cardMsgId, mdCard(`（系统出错）${trunc(error.message, 500)}`), 'error')) {
         st.errorDelivered = true;
-      } catch {}
+      } else {
+        st.cardMsgId = null;
+        st.cardBroken = true;
+      }
     }
     throw error;
   } finally {
@@ -561,8 +598,8 @@ async function resetConversation(key, cwd, prepared) {
   await cancelIfBusy(key);
   await runtime.current?.done;
   await runtime.steerLock;
-  if (previous?.cardMsgId) {
-    await channelFor(key)?.updateCard(previous.cardMsgId, mdCard('⚡ 会话已重置')).catch(() => {});
+  if (previous?.cardMsgId && !previous.cardBroken) {
+    await updateCardSafely(channelFor(key), previous.cardMsgId, mdCard('⚡ 会话已重置'), 'reset');
   }
   await sess.reset(key, true);
   STATE.data[key].cwd = cwd;
@@ -647,6 +684,7 @@ async function drainQueue(key) {
   const st = {
     text: '', toolCount: 0, tools: new Map(), steered: 0, startedAt: Date.now(),
     messageId: entry.messageId, sessionId: null, promptStarted: false, cancelled: false, submitted: false,
+    cardMsgId: null, cardBroken: false,
   };
   runtime.current = st;
   st.done = (async () => {
@@ -751,7 +789,7 @@ async function onCardAction(channel, project, evt) {
     if (!option) return;
     st.pendingPerm.reply({ outcome: 'selected', optionId: value.opt });
     st.pendingPerm = null;
-    await channel.updateCard(evt.messageId, mdCard(option.kind?.startsWith('allow') ? '✅ 已允许' : '❌ 已拒绝')).catch(() => {});
+    await updateCardSafely(channel, evt.messageId, mdCard(option.kind?.startsWith('allow') ? '✅ 已允许' : '❌ 已拒绝'), 'perm');
   }
 }
 

@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
+import { apply as applyAcpPreset } from './standard-preset.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -40,11 +41,20 @@ function fakeSdk() {
       async send(chatId, input, reply) {
         const text = input.card?.body?.elements?.[0]?.content || input.text;
         if (process.env.TEST_FAIL_PROGRESS === '1' && /正在思考/.test(text)) throw new Error('progress unavailable');
+        // Simulate the card API rejecting the message while plain text still works.
+        if (process.env.TEST_FAIL_CARD === '1' && input.card) throw new Error('card unavailable');
         const messageId = `sent-${++nextId}`;
         output({ type: 'send', project: options.appId, chatId, input, replyTo: reply?.replyTo, messageId });
         return { messageId };
       },
-      async updateCard(messageId, card) { output({ type: 'update', project: options.appId, messageId, card }); },
+      async updateCard(messageId, card) {
+        // Simulate Feishu 230001: the target is a plain-text message, not a card.
+        if (process.env.TEST_NOT_CARD === '1') {
+          output({ type: 'update-error', project: options.appId, messageId, code: 230001 });
+          throw Object.assign(new Error('This message is NOT a card'), { code: 230001 });
+        }
+        output({ type: 'update', project: options.appId, messageId, card });
+      },
     };
     return channel;
   }
@@ -249,6 +259,7 @@ async function startBridge(t, options = {}) {
       DSH_HOME: directory,
       DSH_INSTALL_DIR: path.dirname(path.dirname(options.config?.dshBin || binary)), TEST_OPTIONS: JSON.stringify(options),
       TEST_TRACE: traceFile, TEST_CONTROL: controlFile, TEST_FAIL_PROGRESS: options.failProgress ? '1' : '0',
+      TEST_FAIL_CARD: options.failCard ? '1' : '0', TEST_NOT_CARD: options.notCard ? '1' : '0',
     },
   });
   let buffer = '';
@@ -292,6 +303,39 @@ async function startBridge(t, options = {}) {
   return { directory, child, events, traces, wait, message, control, prompts, finalCards };
 }
 const cardText = (event) => event.card?.body.elements[0].content || event.input?.card?.body.elements[0].content || event.input?.text || '';
+
+test('ACP preset bridge mounts standard only for root sessions without a composition', async () => {
+  const listeners = [];
+  const mounts = [];
+  let composed;
+  let recorded = null;
+  const ctx = {
+    on(name, listener) { assert.equal(name, 'agent/created'); listeners.push(listener); },
+    agentPresets: {
+      composedPreset: () => composed,
+      presetForSession: () => recorded,
+      mount: async (agentCtx, id) => { mounts.push([agentCtx, id]); },
+    },
+    logger: { info() {}, warn() {} },
+  };
+  applyAcpPreset(ctx);
+  assert.equal(listeners.length, 1);
+  const agent = (header = { id: 'acp' }) => ({ session: { header }, ctx: { scope: header.id } });
+  await listeners[0]({ agent: agent() });
+  assert.deepEqual(mounts, [[{ scope: 'acp' }, 'standard']]);
+  // Browser sessions already bind their preset during setup.
+  composed = 'standard';
+  await listeners[0]({ agent: agent({ id: 'browser' }) });
+  // Delegated children keep their creator's composition.
+  composed = undefined;
+  await listeners[0]({ agent: agent({ id: 'child', parentSession: 'parent' }) });
+  await listeners[0]({ agent: agent({ id: 'child', origin: 'subagent' }) });
+  // A resumed session with a recorded preset gets that composition back.
+  recorded = 'minimal';
+  await listeners[0]({ agent: agent({ id: 'resumed' }) });
+  assert.equal(mounts.length, 2);
+  assert.deepEqual(mounts[1], [{ scope: 'resumed' }, 'minimal']);
+});
 
 test('Web startup URL is kept in the bridge log', async (t) => {
   const url = 'http://127.0.0.1:3080/?token=test-token';
@@ -461,6 +505,36 @@ test('legacy bindings survive a failed resume and progress send failure still de
   const saved = JSON.parse(fs.readFileSync(path.join(h.directory, 'state.json')));
   assert.equal(saved['a:p2p:chat'].project, 'a');
   assert.ok(!saved.chat);
+});
+
+test('card send failure falls back to text and never updates the text message', async (t) => {
+  const h = await startBridge(t, { failCard: true });
+  h.message('CARD_FALLBACK');
+  const prompt = await h.wait(() => h.prompts()[0]);
+  h.control('finish', prompt.params.sessionId);
+  await h.wait(() => h.events.some((event) => event.type === 'send' && cardText(event) === 'CARD_FALLBACK'));
+  assert.equal(h.events.filter((event) => event.type === 'update').length, 0);
+  const sends = h.events.filter((event) => event.type === 'send');
+  assert.ok(sends.every((event) => event.input.text));
+  assert.equal(cardText(sends.at(-1)), 'CARD_FALLBACK');
+});
+
+test('Feishu 230001 downgrades progress and final delivery to text', async (t) => {
+  const h = await startBridge(t, { notCard: true });
+  h.message('NOT_A_CARD');
+  const prompt = await h.wait(() => h.prompts()[0]);
+  // Let the progress timer hit updateCard once; the bridge must then clear the
+  // card id so the final answer is delivered as text, not another 230001.
+  await h.wait(() => h.events.find((event) => event.type === 'update-error'));
+  h.control('finish', prompt.params.sessionId);
+  await h.wait(() => h.events.some((event) => event.type === 'send' && cardText(event) === 'NOT_A_CARD'));
+  const errors = h.events.filter((event) => event.type === 'update-error');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, 230001);
+  const sends = h.events.filter((event) => event.type === 'send');
+  const final = sends.find((event) => cardText(event) === 'NOT_A_CARD');
+  assert.ok(final.input.text);
+  assert.equal(final.input.card, undefined);
 });
 
 test('sidecar request IDs deduplicate accepted input and idle agents reject append', async (t) => {

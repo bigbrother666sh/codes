@@ -15,7 +15,10 @@ dsh --profile web ───────┘   Web 127.0.0.1:3080 + 所有飞书�
 - bridge 仍是独立 Node 进程：它通过 ACP stdio 驱动那个唯一的 dsh 子进程。一个 dsh
   进程服务全部飞书 chat（每个 chat 一个 ACP session）。
 - `web` profile 的 bundle 组合与托管 overlay 由部署脚本生成，包含 `dsh-base`、
-  `dsh-web-app`、`dsh-acp-app`、OSBI MCP 和 steer 插件。
+  `dsh-web-app`、`dsh-acp-app`、OSBI MCP、steer 插件和 `standard-preset.mjs`。
+  `dsh-acp` 创建会话时不会自动加入 Agent preset，而 `dsh-web-app` 把 bash/read/edit
+  等模型侧工具移入了 preset；`standard-preset.mjs` 在 ACP 根会话 `agent/created`
+  时显式 mount `standard`，否则飞书会话只剩 host plane 的 MCP/会话工具。
 
 ## 部署
 
@@ -88,6 +91,10 @@ bash ~/osbi-net/client/scripts/deepseek-harness/deploy-dsh-feishu.sh
   飞书会话（或 `/new`）即可使用；已存在的会话保留原模型，用 `/model` 切换或
   `/reset` 重开会话。DSH 在进程启动时把 ACP 默认模型解析为快照，运行中改 Web
   配置不会自动改写 ACP 的默认路由。
+- **Agent preset**：ACP 根会话固定使用 `standard`（由 overlay 的
+  `acp-standard-preset` 行显式 mount），不依赖 Web UI 里的“默认 preset”设置；
+  Web UI 的默认 preset 只影响浏览器新建的会话。已记录 preset 的会话恢复时沿用
+  记录值；委派子 agent 继承创建者的 composition。
 - **权限**：托管 overlay 固定 `danger-full-access` + `approval: never`。飞书任务
   无人值守，不能等审批；**bot 的私聊/群成员就是权限边界**，慎加人。审批卡片代码
   仍在（`onPermission`），把策略改回 `ask` 即可用。
@@ -116,6 +123,10 @@ bash ~/osbi-net/client/scripts/deepseek-harness/deploy-dsh-feishu.sh
 
 过程卡只显示工具进度与追加消息计数，最多编辑 16 次，空闲心跳 120 秒。最终回复
 使用最后一条 assistant 消息，工具前的过程叙述会清除；超长结果按 UTF-8 字节分卡。
+
+卡片 API 失败时会自动退化为纯文本，桥接记录该消息“不是卡片”；后续不再对其
+调用 `updateCard`，最终回复也改发新的文本消息。若 Feishu 返回 230001
+（`This message is NOT a card`），同样立即清除卡片 id 并降级，避免反复报错。
 
 ## 运维
 
@@ -153,6 +164,7 @@ node acp-probe.mjs <dsh-bin> <dsh-feishu.patch.yml> <cwd> "hi"  # 不经飞书�
 | `conversations.mjs`、`notices.mjs` | 群聊背景、项目绑定、回执过滤 |
 | `bridge.test.mjs` | 离线进程级回归 |
 | `steer-plugin/index.js` | unix socket 侧车：对运行中的 agent 调 `steer()` 并去重 |
+| `standard-preset.mjs` | 托管 overlay 挂载：为 ACP 根会话显式 mount `standard` preset |
 | `acp-probe.mjs` | 不经飞书的 ACP 探针 |
 | `config.example.json` | 配置模板 |
 
