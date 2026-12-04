@@ -127,6 +127,8 @@ bash ~/osbi-net/client/scripts/deepseek-harness/deploy-dsh-feishu.sh
 卡片 API 失败时会自动退化为纯文本，桥接记录该消息“不是卡片”；后续不再对其
 调用 `updateCard`，最终回复也改发新的文本消息。若 Feishu 返回 230001
 （`This message is NOT a card`），同样立即清除卡片 id 并降级，避免反复报错。
+卡片 JSON 使用 2.0：按钮直接放在 `body.elements`，点击回传数据放在 `behaviors`，
+不能再使用 1.0 的 `tag: action` 容器（否则 Feishu 返回 230099/200861）。
 
 ## 运维
 

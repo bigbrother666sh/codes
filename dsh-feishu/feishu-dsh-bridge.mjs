@@ -291,7 +291,16 @@ class Sessions {
 
 // ─── Feishu helpers ──────────────────────────────────────────────
 const mdCard = (content, extra = []) => ({ schema: '2.0', config: { wide_screen_mode: true }, body: { elements: [{ tag: 'markdown', content }, ...extra] } });
-const btn = (text, value, type = 'default') => ({ tag: 'button', text: { tag: 'plain_text', content: text }, type, value });
+// Card JSON 2.0 has no `action` container: buttons are direct body elements and
+// callbacks must be declared under `behaviors`. Keeping a legacy `value` too
+// costs nothing and preserves the old fake-SDK/sidecar test shape.
+const btn = (text, value, type = 'default') => ({
+  tag: 'button',
+  text: { tag: 'plain_text', content: text },
+  type,
+  value,
+  behaviors: [{ type: 'callback', value }],
+});
 // `content` is markdown text, or a ready card object (has `schema`) which is sent as-is.
 // The result carries `cardSent`: false means the text fallback was used, so the
 // returned message id belongs to a text message and must never be card-updated
@@ -352,13 +361,13 @@ function replyChunks(text) {
 function permissionCard(p) {
   const detail = typeof p.toolCall?.rawInput === 'object' ? JSON.stringify(p.toolCall.rawInput, null, 1) : String(p.toolCall?.rawInput ?? '');
   return mdCard(`**🔒 需要审批**\n工具: \`${p.toolCall?.title ?? '?'}\`\n\`\`\`\n${trunc(detail, 1500)}\n\`\`\``,
-    [{ tag: 'action', actions: (p.options || []).map((option) =>
+    (p.options || []).map((option) =>
       btn(option.name || option.optionId, { action: 'perm', id: p.sessionId, opt: option.optionId },
-        option.kind?.startsWith('reject') ? 'danger' : 'default')) }]);
+        option.kind?.startsWith('reject') ? 'danger' : 'default')));
 }
 // Progress card with a stop button. chatId travels in the button value
 // because card actions do not carry the chat reliably in all SDK versions.
-const progressCard = (chatId, text) => mdCard(text, [{ tag: 'action', actions: [btn('⏹ 停止', { action: 'stop', chat: chatId }, 'danger')] }]);
+const progressCard = (chatId, text) => mdCard(text, [btn('⏹ 停止', { action: 'stop', chat: chatId }, 'danger')]);
 
 // ─── bridge wiring ────────────────────────────────────────────────
 const acp = new Acp();
