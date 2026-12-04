@@ -285,7 +285,7 @@ async function startBridge(t, options = {}) {
     }
     fs.rmSync(directory, { recursive: true, force: true });
   });
-  const traces = () => fs.readFileSync(traceFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  const traces = () => parseTrace(fs.readFileSync(traceFile, 'utf8'));
   const wait = async (predicate) => {
     const deadline = Date.now() + 6000;
     while (Date.now() < deadline) {
@@ -303,7 +303,24 @@ async function startBridge(t, options = {}) {
   await wait(() => events.filter((event) => event.type === 'connected').length === 2);
   return { directory, child, events, traces, wait, message, control, prompts, finalCards };
 }
+// A concurrent append may expose an unfinished final JSONL record.
+function parseTrace(text) {
+  return text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(JSON.parse);
+}
+
 const cardText = (event) => event.card?.body.elements[0].content || event.input?.card?.body.elements[0].content || event.input?.text || '';
+
+test('trace polling waits for complete JSONL records and rejects malformed completed records', () => {
+  const first = { method: 'initialize' };
+  const prompt = { method: 'session/prompt', text: '中文🙂 response '.repeat(10000) };
+  const prefix = JSON.stringify(first) + '\n';
+  const record = JSON.stringify(prompt);
+  assert.deepEqual(parseTrace(record.slice(0, 103018)), []);
+  assert.deepEqual(parseTrace(prefix + record.slice(0, 103018)), [first]);
+  assert.deepEqual(parseTrace(prefix + record), [first]);
+  assert.deepEqual(parseTrace(prefix + record + '\n'), [first, prompt]);
+  assert.throws(() => parseTrace(prefix + '{invalid}\n'), SyntaxError);
+});
 
 test('ACP preset bridge mounts standard only for root sessions without a composition', async () => {
   const listeners = [];
