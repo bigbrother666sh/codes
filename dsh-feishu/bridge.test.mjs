@@ -67,6 +67,7 @@ async function fakeDsh() {
   const { createInterface } = await import('node:readline');
   const { pathToFileURL } = await import('node:url');
   const options = JSON.parse(process.env.TEST_OPTIONS);
+  if (options.startupDelayMs) await new Promise((resolve) => setTimeout(resolve, options.startupDelayMs));
   const write = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
   const trace = (event) => fs.appendFileSync(process.env.TEST_TRACE, JSON.stringify(event) + '\n');
   if (options.webUrl) process.stdout.write(`dsh web: ${options.webUrl}\n`);
@@ -613,14 +614,18 @@ test('permission cards use ACP option IDs and stop buttons work without event ch
 });
 
 test('initialization timeouts release busy state and permit retry', async (t) => {
-  const h = await startBridge(t, { hangInitialize: true, config: { requestTimeoutMs: 60 } });
-  h.message('first');
-  await h.wait(() => h.events.find((event) => /initialize timed out/.test(cardText(event))));
-  h.message('retry');
-  await h.wait(() => h.events.filter((event) => /initialize timed out/.test(cardText(event))).length === 2);
-  h.message('/status');
-  await h.wait(() => h.events.find((event) => /⏸ 空闲/.test(cardText(event))));
-  assert.equal(h.traces().filter((trace) => trace.method === 'initialize').length, 2);
+  for (const startupDelayMs of [0, 200]) await t.test(`child startup delay ${startupDelayMs} ms`, async (t) => {
+    // The deadline includes spawning Node. Let a cold child read initialize
+    // before testing timeout cleanup and a second initialization attempt.
+    const h = await startBridge(t, { hangInitialize: true, startupDelayMs, config: { requestTimeoutMs: 1500 } });
+    h.message('first');
+    await h.wait(() => h.events.find((event) => /initialize timed out/.test(cardText(event))));
+    h.message('retry');
+    await h.wait(() => h.events.filter((event) => /initialize timed out/.test(cardText(event))).length === 2);
+    h.message('/status');
+    await h.wait(() => h.events.find((event) => /⏸ 空闲/.test(cardText(event))));
+    assert.equal(h.traces().filter((trace) => trace.method === 'initialize').length, 2);
+  });
 });
 
 test('cross-bot receipts are filtered while AI answers and user quotations remain background', async (t) => {
